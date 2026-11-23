@@ -10,11 +10,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 )
 
 // DefaultBaseURL serves raw files from the main branch of the chain registry.
 const DefaultBaseURL = "https://raw.githubusercontent.com/cosmos/chain-registry/master"
+
+// DefaultListURL lists the registry's folders through GitHub's contents API.
+const DefaultListURL = "https://api.github.com/repos/cosmos/chain-registry/contents"
 
 // Chain is the subset of chain.json that cosmup uses.
 type Chain struct {
@@ -58,15 +62,24 @@ func (v Version) ID() string {
 
 type Client struct {
 	BaseURL string
+	// ListURL serves folder listings in the shape of GitHub's contents API.
+	ListURL string
 	HTTP    *http.Client
 }
 
 var errNotFound = errors.New("not found")
 
 func (c *Client) get(ctx context.Context, path string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/"+path, nil)
+	return c.getURL(ctx, strings.TrimRight(c.BaseURL, "/")+"/"+path, path, out)
+}
+
+func (c *Client) getURL(ctx context.Context, u, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return err
+	}
+	if c.ListURL != "" && strings.HasPrefix(u, c.ListURL) {
+		req.Header.Set("Accept", "application/vnd.github+json")
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -75,6 +88,9 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
 		return errNotFound
+	}
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		return fmt.Errorf("GET %s: %s (GitHub's API rate limit may be used up; try again later)", path, resp.Status)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("GET %s: %s", path, resp.Status)
@@ -121,6 +137,39 @@ func (c *Client) Versions(ctx context.Context, ch *Chain) ([]Version, error) {
 		return nil, err
 	}
 	return vf.Versions, nil
+}
+
+// Mainnets lists the chain names at the top of the registry.
+func (c *Client) Mainnets(ctx context.Context) ([]string, error) { return c.dirs(ctx, "") }
+
+// Testnets lists the chain names in the registry's testnets folder.
+func (c *Client) Testnets(ctx context.Context) ([]string, error) { return c.dirs(ctx, "testnets") }
+
+// dirs lists the chain folders in dir: every subfolder except the
+// registry's own (testnets, and those starting with "_" or ".").
+func (c *Client) dirs(ctx context.Context, dir string) ([]string, error) {
+	u := strings.TrimRight(c.ListURL, "/")
+	path := "/"
+	if dir != "" {
+		u += "/" + dir
+		path = dir
+	}
+	var entries []struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
+	}
+	if err := c.getURL(ctx, u, "chain registry listing "+path, &entries); err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		if e.Type != "dir" || e.Name == "testnets" || strings.HasPrefix(e.Name, "_") || strings.HasPrefix(e.Name, ".") {
+			continue
+		}
+		names = append(names, e.Name)
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 func norm(s string) string { return strings.TrimPrefix(strings.TrimSpace(s), "v") }

@@ -45,6 +45,7 @@ With Go installed, you can instead build from source with `go install github.com
 ## Usage
 
 ```sh
+cosmup chains                    # every chain name in the registry (--testnets, --mainnets, --installable)
 cosmup list cosmoshub            # versions in the registry, and which have a binary for your platform
 cosmup install osmosis           # registry's recommended version, verified and activated
 cosmup install osmosis@v30.0.0   # a specific version (tag, version, or upgrade name like v30)
@@ -57,6 +58,7 @@ cosmup remove osmosis            # delete every installed version of a chain
 cosmup prune                     # keep only the version each chain uses; delete the rest
 cosmup install cosmoshubtestnet  # testnets work too (names from the registry's testnets/ folder)
 cosmup cosmovisor cosmoshub      # validators: stage the next upgrade's binary for cosmovisor
+cosmup install --help            # any command's usage and flags (also -h, or cosmup help install)
 ```
 
 Use the chain's name from the chain registry, not its binary's name: `cosmoshub`, not `gaiad`. Testnets have their own names, such as `cosmoshubtestnet`.

@@ -302,3 +302,102 @@ func TestBundledLibraries(t *testing.T) {
 		t.Fatalf("wrapper still present: %v", err)
 	}
 }
+
+func TestHelp(t *testing.T) {
+	t.Setenv("COSMUP_HOME", t.TempDir())
+	cosmup := func(wantCode int, args ...string) (string, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if code := run(context.Background(), args, &out, &errOut); code != wantCode {
+			t.Fatalf("cosmup %v: exit %d, want %d\n%s%s", args, code, wantCode, out.String(), errOut.String())
+		}
+		return out.String(), errOut.String()
+	}
+	for _, args := range [][]string{{}, {"-h"}, {"--help"}, {"help"}} {
+		if out, _ := cosmup(0, args...); !strings.Contains(out, "cosmup install <chain>") {
+			t.Fatalf("cosmup %v: no usage:\n%s", args, out)
+		}
+	}
+	for cmd := range commandHelp {
+		for _, args := range [][]string{{cmd, "--help"}, {cmd, "-h"}, {"help", cmd}, {cmd, "somechain", "--insecure", "-h"}} {
+			out, _ := cosmup(0, args...)
+			if !strings.HasPrefix(out, "Usage: cosmup "+cmd) {
+				t.Fatalf("cosmup %v: wrong help:\n%s", args, out)
+			}
+		}
+	}
+	if _, errOut := cosmup(1, "install", "--bogus"); !strings.Contains(errOut, "unknown flag --bogus for install") || !strings.Contains(errOut, "Usage: cosmup install") {
+		t.Fatalf("bad flag output:\n%s", errOut)
+	}
+	if _, errOut := cosmup(1, "use", "--insecure"); !strings.Contains(errOut, "unknown flag --insecure for use") {
+		t.Fatalf("--insecure accepted by use:\n%s", errOut)
+	}
+	if _, errOut := cosmup(1, "frobnicate"); !strings.Contains(errOut, `unknown command "frobnicate"`) {
+		t.Fatalf("unknown command output:\n%s", errOut)
+	}
+	if _, errOut := cosmup(1, "help", "frobnicate"); !strings.Contains(errOut, `no help for "frobnicate"`) {
+		t.Fatalf("help for unknown command:\n%s", errOut)
+	}
+	if _, errOut := cosmup(1, "install"); !strings.HasPrefix(errOut, "Usage: cosmup install") {
+		t.Fatalf("missing argument should print the command's help:\n%s", errOut)
+	}
+}
+
+func TestChains(t *testing.T) {
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	js := func(path string, v any) {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(v) })
+	}
+	entries := func(names ...string) []map[string]string {
+		var out []map[string]string
+		for _, n := range names {
+			typ := "dir"
+			if strings.Contains(n, ".") && !strings.HasPrefix(n, ".") {
+				typ = "file"
+			}
+			out = append(out, map[string]string{"name": n, "type": typ})
+		}
+		return out
+	}
+	js("/contents", entries(".github", "_IBC", "_non-cosmos", "osmosis", "cosmoshub", "testnets", "README.md", "nobinary"))
+	js("/contents/testnets", entries("_IBC", "osmosistestnet", "cosmoshubtestnet"))
+	chain := func(name string, bins map[string]string) {
+		js("/raw/"+name+"/chain.json", map[string]any{"chain_name": name, "daemon_name": name + "d", "codebase": map[string]any{"tag": "v1.0.0", "binaries": bins}})
+	}
+	chain("osmosis", map[string]string{platform: "https://x/osmosisd"})
+	chain("cosmoshub", map[string]string{platform: "https://x/gaiad"})
+	chain("nobinary", map[string]string{"plan9/mips": "https://x/y"})
+	js("/raw/testnets/osmosistestnet/chain.json", map[string]any{"chain_name": "osmosistestnet", "daemon_name": "osmosisd",
+		"codebase": map[string]any{"tag": "v1.0.0", "binaries": map[string]string{platform: "https://x/osmosisd"}}})
+	// cosmoshubtestnet has no chain.json: --installable skips it.
+
+	t.Setenv("COSMUP_HOME", t.TempDir())
+	defaultURL, defaultList := registryURL, registryListURL
+	registryURL, registryListURL = srv.URL+"/raw", srv.URL+"/contents"
+	t.Cleanup(func() { registryURL, registryListURL = defaultURL, defaultList })
+
+	cosmup := func(wantCode int, args ...string) string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if code := run(context.Background(), args, &out, &errOut); code != wantCode {
+			t.Fatalf("cosmup %v: exit %d, want %d\n%s%s", args, code, wantCode, out.String(), errOut.String())
+		}
+		return out.String() + errOut.String()
+	}
+	same := func(got, want string) {
+		t.Helper()
+		if got != want {
+			t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+		}
+	}
+	hint := "See a chain's versions with: cosmup list <chain>. Only chains with a binary for your platform: cosmup chains --installable\n"
+	same(cosmup(0, "chains"), "Mainnets (3):\n  cosmoshub\n  nobinary\n  osmosis\nTestnets (2):\n  cosmoshubtestnet\n  osmosistestnet\n"+hint)
+	same(cosmup(0, "chains", "--testnets"), "Testnets (2):\n  cosmoshubtestnet\n  osmosistestnet\n"+hint)
+	same(cosmup(0, "chains", "--mainnets", "--installable"), "Mainnets with a "+platform+" binary (2):\n  cosmoshub\n  osmosis\n")
+	same(cosmup(0, "chains", "--installable"), "Mainnets with a "+platform+" binary (2):\n  cosmoshub\n  osmosis\nTestnets with a "+platform+" binary (1):\n  osmosistestnet\n")
+	cosmup(1, "chains", "--mainnets", "--testnets")
+	cosmup(1, "chains", "osmosis")
+}

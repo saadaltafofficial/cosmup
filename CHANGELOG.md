@@ -4,6 +4,13 @@ All notable changes to cosmup are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+- `cosmup chains` lists every chain name in the Cosmos chain registry, mainnets then testnets, so you can find the right name without leaving the terminal. `--mainnets` or `--testnets` lists one kind; `--installable` keeps only chains whose recommended version has a binary for your platform. ([#2](https://github.com/saadaltafofficial/cosmup/issues/2))
+- `--help` / `-h` on every command (`cosmup install --help`), and `cosmup help <command>`, print that command's usage, flags and examples. ([#1](https://github.com/saadaltafofficial/cosmup/issues/1))
+
+### Changed
+- An unknown flag or a missing argument now prints that command's help instead of the full usage, and flags are only accepted by the commands that use them (`--insecure` on `install`, `update` and `cosmovisor`).
+
 ## [0.2.5] - 2026-11-12
 
 ### Fixed

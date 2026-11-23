@@ -17,6 +17,7 @@ import (
 	"runtime/debug"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/saadaltafofficial/cosmup/internal/installer"
@@ -31,12 +32,18 @@ var version = "dev"
 // so tests can point it at a fake registry.
 var registryURL = registry.DefaultBaseURL
 
+// registryListURL lists the registry's folders (GitHub's contents API).
+// Like registryURL, it is a variable only for tests.
+var registryListURL = registry.DefaultListURL
+
 const usage = `cosmup - install and switch Cosmos chain binaries
 
 Usage:
   cosmup install <chain>[@version] [--insecure]   install (default: registry's recommended version) and activate
   cosmup use <chain>@<version>                    activate an installed version
   cosmup list [chain]                             installed versions, or a chain's versions in the registry
+  cosmup chains [--mainnets|--testnets] [--installable]
+                                                  every chain name in the registry
   cosmup check <chain>                            compare your binary with the version the network runs
   cosmup update [--insecure]                      install the recommended version of every installed chain
   cosmup remove <chain>[@version]                 delete one installed version, or all of a chain's versions
@@ -45,11 +52,12 @@ Usage:
                                                   put a verified upgrade binary in cosmovisor's upgrades folder
                                                   (default: the upgrade scheduled on the network)
   cosmup version
+  cosmup help [command]                           this help, or a command's (same as cosmup <command> --help)
 
 Chain names:
   Use the chain's name from the Cosmos chain registry (github.com/cosmos/chain-registry),
   not the name of its binary: cosmoshub, not gaiad. Testnets have their own names,
-  such as cosmoshubtestnet.
+  such as cosmoshubtestnet. Run cosmup chains to see them all.
 
 Where things go:
   cosmup keeps binaries in ~/.cosmup (set COSMUP_HOME to change it).
@@ -59,6 +67,137 @@ cosmovisor:
   cosmup cosmovisor writes into your node's home folder: $DAEMON_HOME if set,
   otherwise the registry's default for the chain (~/.gaia for cosmoshub).
 `
+
+// commandHelp is what "cosmup <command> --help" prints.
+var commandHelp = map[string]string{
+	"install": `Usage: cosmup install <chain>[@version] [--insecure]
+
+Download a chain's binary from the Cosmos chain registry, verify its sha256,
+and make it the active one in ~/.cosmup/bin. Without a version, cosmup
+installs the registry's recommended version. The version can be a tag
+(v6.0.0), a recommended version (6.0.0) or an upgrade name (v6).
+
+Flags:
+  --insecure   install even if the registry lists no checksum for the binary
+  -h, --help   show this help
+
+Examples:
+  cosmup install osmosis
+  cosmup install osmosis@v25.0.0
+`,
+	"use": `Usage: cosmup use <chain>@<version>
+
+Make an installed version the active one in ~/.cosmup/bin.
+
+Flags:
+  -h, --help   show this help
+
+Example:
+  cosmup use osmosis@v25.0.0
+`,
+	"list": `Usage: cosmup list [chain]
+
+Without a chain, list installed versions; * marks the active one.
+With a chain, list its versions in the registry, newest first, and say which
+are recommended, installed, or have no binary for your platform.
+To see which chain names exist, run: cosmup chains
+
+Flags:
+  -h, --help   show this help
+
+Examples:
+  cosmup list
+  cosmup list cosmoshub
+`,
+	"chains": `Usage: cosmup chains [--mainnets|--testnets] [--installable]
+
+List every chain name in the Cosmos chain registry, mainnets then testnets.
+These are the names the other commands take (cosmoshub, not gaiad).
+
+Flags:
+  --mainnets      list only mainnets
+  --testnets      list only testnets
+  --installable   only chains whose recommended version has a binary for your
+                  platform (reads every chain's chain.json, so it is slower)
+  -h, --help      show this help
+
+Examples:
+  cosmup chains
+  cosmup chains --testnets
+  cosmup chains --installable
+`,
+	"check": `Usage: cosmup check <chain>
+
+Compare your binary's version with the version the network runs, and show
+any upgrade scheduled on the network. Exits 1 if they don't match.
+
+Flags:
+  -h, --help   show this help
+
+Example:
+  cosmup check cosmoshub
+`,
+	"update": `Usage: cosmup update [--insecure]
+
+Install the registry's recommended version of every installed chain. A new
+version is activated unless its binary name is in use by another chain
+(for example a testnet sharing gaiad).
+
+Flags:
+  --insecure   install even if the registry lists no checksum for a binary
+  -h, --help   show this help
+`,
+	"remove": `Usage: cosmup remove <chain>[@version]
+
+Delete one installed version, or with no version every installed version of
+the chain. The active version can only be removed together with the rest.
+
+Flags:
+  -h, --help   show this help
+
+Examples:
+  cosmup remove osmosis@v24.0.0
+  cosmup remove osmosis
+`,
+	"prune": `Usage: cosmup prune
+
+Delete every installed version except the one each chain uses (the active
+one, or the most recently installed if none is active).
+
+Flags:
+  -h, --help   show this help
+`,
+	"cosmovisor": `Usage: cosmup cosmovisor <chain> [upgrade] [--insecure]
+
+Put a verified upgrade binary where cosmovisor looks for it:
+$DAEMON_HOME/cosmovisor/upgrades/<upgrade>/bin/<daemon>. Without an upgrade
+name, cosmup uses the upgrade scheduled on the network. DAEMON_HOME defaults
+to the registry's node home for the chain (~/.gaia for cosmoshub).
+
+Flags:
+  --insecure   install even if the registry lists no checksum for the binary
+  -h, --help   show this help
+
+Examples:
+  cosmup cosmovisor cosmoshub
+  cosmup cosmovisor cosmoshub v19
+`,
+	"version": `Usage: cosmup version
+
+Print cosmup's version.
+
+Flags:
+  -h, --help   show this help
+`,
+}
+
+// commandFlags are the flags each command accepts, besides -h/--help.
+var commandFlags = map[string][]string{
+	"install":    {"--insecure"},
+	"update":     {"--insecure"},
+	"cosmovisor": {"--insecure"},
+	"chains":     {"--mainnets", "--testnets", "--installable"},
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -74,8 +213,60 @@ type app struct {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprint(stdout, usage)
+		return 0
+	}
+	cmd := args[0]
+	if cmd == "help" {
+		if len(args) == 1 {
+			fmt.Fprint(stdout, usage)
+			return 0
+		}
+		if h, ok := commandHelp[args[1]]; ok && len(args) == 2 {
+			fmt.Fprint(stdout, h)
+			return 0
+		}
+		fmt.Fprintf(stderr, "cosmup: no help for %q\n\n", strings.Join(args[1:], " "))
+		fmt.Fprint(stderr, usage)
+		return 1
+	}
+	help, known := commandHelp[cmd]
+	if !known {
+		fmt.Fprintf(stderr, "cosmup: unknown command %q\n\n", cmd)
+		fmt.Fprint(stderr, usage)
+		return 1
+	}
+
+	for _, arg := range args[1:] {
+		if arg == "-h" || arg == "--help" {
+			fmt.Fprint(stdout, help)
+			return 0
+		}
+	}
+	var positional []string
+	flags := map[string]bool{}
+	for _, arg := range args[1:] {
+		switch {
+		case strings.HasPrefix(arg, "-"):
+			ok := false
+			for _, f := range commandFlags[cmd] {
+				ok = ok || f == arg
+			}
+			if !ok {
+				fmt.Fprintf(stderr, "cosmup: unknown flag %s for %s\n\n", arg, cmd)
+				fmt.Fprint(stderr, help)
+				return 1
+			}
+			flags[arg] = true
+		default:
+			positional = append(positional, arg)
+		}
+	}
+	insecure := flags["--insecure"]
+
+	if cmd == "version" && len(positional) == 0 {
+		fmt.Fprintln(stdout, "cosmup", buildVersion())
 		return 0
 	}
 	st, err := store.Default()
@@ -86,29 +277,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	a := &app{
 		out:   stdout,
 		store: st,
-		reg:   &registry.Client{BaseURL: registryURL, HTTP: &http.Client{Timeout: 30 * time.Second}},
+		reg:   &registry.Client{BaseURL: registryURL, ListURL: registryListURL, HTTP: &http.Client{Timeout: 30 * time.Second}},
 		http:  &http.Client{},
 	}
 
-	var positional []string
-	insecure := false
-	for _, arg := range args[1:] {
-		switch {
-		case arg == "--insecure":
-			insecure = true
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "cosmup: unknown flag %s\n", arg)
-			return 1
-		default:
-			positional = append(positional, arg)
-		}
-	}
-
-	cmd := args[0]
 	switch {
-	case cmd == "version":
-		fmt.Fprintln(stdout, "cosmup", buildVersion())
-		return 0
 	case cmd == "install" && len(positional) == 1:
 		err = a.install(ctx, positional[0], insecure, true)
 	case cmd == "remove" && len(positional) == 1:
@@ -123,6 +296,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = a.use(positional[0])
 	case cmd == "list" && len(positional) <= 1:
 		err = a.list(ctx, positional)
+	case cmd == "chains" && len(positional) == 0 && !(flags["--mainnets"] && flags["--testnets"]):
+		err = a.chains(ctx, !flags["--testnets"], !flags["--mainnets"], flags["--installable"])
 	case cmd == "check" && len(positional) == 1:
 		var upToDate bool
 		upToDate, err = a.check(ctx, positional[0])
@@ -130,7 +305,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	default:
-		fmt.Fprint(stderr, usage)
+		fmt.Fprint(stderr, help)
 		return 1
 	}
 	if err != nil {
@@ -528,6 +703,73 @@ func (a *app) list(ctx context.Context, args []string) error {
 		fmt.Fprintf(a.out, "%s %-12s %s\n", mark(state[v.ID()] == "active"), v.ID(), strings.Join(notes, ", "))
 	}
 	return nil
+}
+
+// chains prints the registry's chain names, mainnets then testnets. With
+// installable, it keeps only chains whose recommended version has a binary
+// for this platform, and marks which of those have no checksum.
+func (a *app) chains(ctx context.Context, mainnets, testnets, installable bool) error {
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	type group struct {
+		title string
+		on    bool
+		get   func(context.Context) ([]string, error)
+	}
+	for _, g := range []group{{"Mainnets", mainnets, a.reg.Mainnets}, {"Testnets", testnets, a.reg.Testnets}} {
+		if !g.on {
+			continue
+		}
+		names, err := g.get(ctx)
+		if err != nil {
+			return err
+		}
+		if installable {
+			if names, err = a.installable(ctx, names, platform); err != nil {
+				return err
+			}
+			fmt.Fprintf(a.out, "%s with a %s binary (%d):\n", g.title, platform, len(names))
+		} else {
+			fmt.Fprintf(a.out, "%s (%d):\n", g.title, len(names))
+		}
+		for _, n := range names {
+			fmt.Fprintf(a.out, "  %s\n", n)
+		}
+	}
+	if !installable {
+		fmt.Fprintln(a.out, "See a chain's versions with: cosmup list <chain>. Only chains with a binary for your platform: cosmup chains --installable")
+	}
+	return nil
+}
+
+// installable fetches each chain.json (a few at a time) and keeps the
+// names whose recommended version has a binary for platform. Chains whose
+// chain.json can't be read are skipped.
+func (a *app) installable(ctx context.Context, names []string, platform string) ([]string, error) {
+	ok := make([]bool, len(names))
+	sem := make(chan struct{}, 16)
+	var wg sync.WaitGroup
+	for i, n := range names {
+		wg.Add(1)
+		go func(i int, n string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if ch, err := a.reg.Chain(ctx, n); err == nil {
+				_, ok[i] = ch.Codebase.Binaries[platform]
+			}
+		}(i, n)
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var out []string
+	for i, n := range names {
+		if ok[i] {
+			out = append(out, n)
+		}
+	}
+	return out, nil
 }
 
 func (a *app) check(ctx context.Context, chainName string) (bool, error) {
